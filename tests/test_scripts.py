@@ -171,6 +171,32 @@ def test_chat_mode_posts_chat_completions_and_reads_its_usage(monkeypatch):
     assert seen and set(seen) == {("chat/completions", True)} and r["ok"] > 0 and r["out"] == 7 * r["ok"]
 
 
+def test_streamed_chat_starts_the_ttft_clock_on_a_reasoning_delta():
+    """Ergo's server streams its thinking as delta.reasoning, not reasoning_content. Answers that were all thinking
+    recorded no first token at all, so every TTFT read 0."""
+    import time
+    bench = _load("benchmark")
+
+    class Resp:
+        status_code = 200
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def iter_lines(self):
+            time.sleep(0.02)
+            yield b'data: {"choices": [{"delta": {"role": "assistant"}}]}'
+            yield b'data: {"choices": [{"delta": {"reasoning": "Thinking"}}]}'
+            time.sleep(0.05)
+            yield b'data: {"choices": [{"delta": {"reasoning": " more"}}]}'
+            yield b'data: {"choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 2}}'
+            yield b"data: [DONE]"
+
+    class Session:
+        def post(self, url, json, timeout, stream=False): return Resp()
+
+    dt, ttft, used_in, used_out, _ = bench.ask_chat(Session(), "http://u", "m", "hi", 5, stream=True)
+    assert 0.01 < ttft < dt and (used_in, used_out) == (3, 2)
+
+
 def test_a_level_drains_its_in_flight_requests_and_counts_only_the_window(monkeypatch):
     """Exiting with requests open left the engine generating them behind CloudFront, and the next level
     started behind that backlog. The worker now waits for them and does not count the late ones."""

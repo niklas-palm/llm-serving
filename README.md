@@ -261,6 +261,7 @@ grace for a slow first start* in docs/tuning.md):
 | `moonshotai/Kimi-K2.6` | MoE, 1T, native INT4 | 4 or 8 (B200) | INT4 | `extraArgs: --trust-remote-code --default-chat-template-kwargs '{"thinking": false}'` for thinking off; parsers `kimi_k2`; `kvCacheDtype: auto`; does not fit 8 × H100 at 32k |
 | `MiniMaxAI/MiniMax-M2.7` | MoE | 2 (B200), 4 (H100) | publisher fp8 | `extraArgs: --trust-remote-code`; parsers `minimax_m2` |
 | `MiniMaxAI/MiniMax-M3.1-Flash` (0.34.0) | MoE, sparse attention, 428B | 4 per engine (B200) | publisher | `kvCacheDtype: auto`, `extraArgs: --kv-cache-dtype fp8 --attention-config '{"indexer_kv_dtype": "fp8"}' --block-size 128 --compilation-config '{"cudagraph_mode": "FULL_AND_PIECEWISE"}' --disable-hybrid-kv-cache-manager`, `extraEnv: {VLLM_FLOAT32_MATMUL_PRECISION: "high"}`, `maxModelLen: 131072`; parsers `minimax_m3`. The later `--kv-cache-dtype` wins: the recipe's NVFP4 KV cache needs CUDA 13.4 and the image has 13.0. Ran with `VLLM_ENGINE_READY_TIMEOUT_S: "3600"` and a start of about 12 minutes; its DSpark drafter is one `--speculative-config` |
+| `Amazon-FMR/Ergo` (vLLM's Ergo image) | MoE, 1.1T / 55B active, sliding window on 3 of 4 layers | 8 (B200) | publisher MXFP4 experts; MXFP8 only without the drafter | the config below |
 | `Qwen/Qwen3.8-Flash-Next-FP8` | hybrid MoE, multimodal | 4 or 8 (H100) | publisher fp8 | `kvCacheDtype: auto` (refuses fp8), `gpuMemoryUtilization: 0.85`, `enableExpertParallel`, `extraEnv: {VLLM_PLE_CPU_OFFLOAD: "1"}`, `extraArgs: --moe-backend triton --no-enable-flashinfer-autotune`; parsers `qwen3_coder` / `qwen3` |
 | `Qwen/Qwen3-Coder-480B-A35B-Instruct-FP8` | MoE, 35B active | 8 (H100) | publisher fp8 | `maxModelLen: 32768`; `toolCallParser: qwen3_coder` |
 | `stepfun-ai/Step-3.7-Flash-FP8` | MoE | 4 (H100) | publisher fp8 | `extraArgs: --trust-remote-code`; parsers `step3p5` |
@@ -271,6 +272,57 @@ Inkling 2 is not in vLLM 0.34.0. `thinkingmachines/Inkling-2-Mini` served on one
 (`vllm/vllm-openai:inkling-2-mini` as the Dockerfile's base, parsers `inkling`); its DSpark drafter fails there at
 start (`no kernel image is available for execution on the device`). `Inkling-2-Small` did not load in its day-0
 image on eight B200s (an assertion on its quantisation config, with or without `--quantization inkling2`).
+
+Amazon's Ergo is not in a vLLM release yet. It served on one `p6-b200.48xlarge` from vLLM's Ergo image
+(`FROM vllm/vllm-openai:amazon-fmr-ergo` in `container/Dockerfile`, then `scripts/build_image.py` with a tag of its
+own) with vLLM's recipe for eight B300s plus expert parallelism, which the image refuses to start without:
+
+```yaml
+instanceType: p6-b200.48xlarge
+modelId: Amazon-FMR/Ergo
+estimatedParamsBillions: 313     # the 626 GB checkpoint at the stack's 2 bytes a parameter
+healthCheckGraceMinutes: 60      # the first start fetched 583 GiB in 19 min and served after 32
+toolCallParser: ergo
+reasoningParser: ergo
+tuning:
+  tensorParallel: 8
+  enableExpertParallel: true
+  maxNumBatchedTokens: 8192
+extraArgs: >-
+  --tool-strict-level function --override-generation-config '{"max_new_tokens": 131072}' --async-scheduling
+  --moe-backend deep_gemm_mega_moe --attention-backend FLASHINFER --kv-cache-dtype-skip-layers sliding_window
+  --enable-batch-sharded-sampling
+  --attention-config '{"disable_flashinfer_q_quantization": true, "use_trtllm_attention": true, "flashinfer_balanced_decode": true, "flash_attn_balanced_decode": true}'
+  --speculative-config '{"method": "dspark", "model": "Amazon-FMR/Ergo-dspark", "num_speculative_tokens": 8, "attention_backend": "FLASH_ATTN", "draft_sample_method": "probabilistic", "rejection_sample_method": "block"}'
+  --draft-kv-pool
+extraEnv:
+  VLLM_USE_RUST_FRONTEND: "1"
+  VLLM_ENGINE_READY_TIMEOUT_S: "3600"
+  VLLM_ERGO_SP_FUSED_ALL_GATHER_MIN_ROWS: "2048"
+  VLLM_ENABLE_GEMM_RS: "1"
+  PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
+  VLLM_ENABLE_STARTUP_PLAN: "0"  # this build refuses a saved startup plan on a restart (troubleshooting)
+```
+
+Measured with it (vLLM's Ergo image, 1k-token prompts and 190-token answers unless named):
+- **Throughput:** 37.7 requests a second at 256 in flight. Leave `maxNumSeqs` at the stack's 256: the recipe's 64
+  caps it at 22 from 64 in flight on, and the requests above 64 wait (time to first token 8.6 s at 256).
+- **The drafter pays at every load:** without it 0.80x at the same cap, and one request decodes at 99 instead of
+  242 tokens a second (448 on a long answer).
+- **Time to first token**, streamed, the first token of its reasoning: 46 ms alone, 0.15 s at 64 in flight with
+  the recipe's cap; 0.45 s for a 32k prompt, 1.5 s for 100k, and 42 s for one prompt of 1,002,300 tokens sent from
+  Europe (its upload included), which still found the fact hidden in it.
+- **KV cache:** 72 GiB per GPU holds 14M tokens at the recipe's cap and 8.3M at 256 (the drafter's own pool grows
+  with the cap; 17M without it): only the 16 global-attention layers keep the whole context. Shared
+  prefixes come from the cache (94% of prompt tokens on a shared 1k prefix), and cached 16k and 32k prompts serve
+  as fast as cached 1k ones.
+- **Answers:** GSM8K 97.3% +- 0.5 on the full test set at its sampling defaults (temperature 1.0, top_p 0.99).
+  It always reasons unless asked not to: `"chat_template_kwargs": {"enable_thinking": false}` gave the same short
+  answers in 3 to 13 tokens instead of 60 to 180. Tool calls (parallel and chained), strict tool schemas and
+  `json_schema` output came back right, and `/v1/responses` works.
+- **Other layouts measured worse:** attention DP2 x TP4 0.86x of this at 512 in flight; the MXFP8 build fits only
+  without the drafter (150 GiB of weights per GPU, 1.7M tokens of KV) and served 0.75x of MXFP4 at the same
+  settings, with the same GSM8K within error.
 
 Formats, kernels and what each one costs in throughput and in answers are in *Choosing a model to host*,
 *Quantisation is two independent decisions* and the two quality sections of
