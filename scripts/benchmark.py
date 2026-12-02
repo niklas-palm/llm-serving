@@ -190,7 +190,8 @@ def ask_chat(sess, url: str, model: str, text: str, max_out: int, stream: bool,
             ev = json.loads(line[6:])
             for c in ev.get("choices") or []:
                 delta = c.get("delta") or {}
-                if (delta.get("content") or delta.get("reasoning_content")) and not ttft:
+                # Servers name the thinking field reasoning_content or reasoning; either is the first token.
+                if (delta.get("content") or delta.get("reasoning_content") or delta.get("reasoning")) and not ttft:
                     ttft = time.perf_counter() - t0
                 parts.append(delta.get("content") or "")
             usage = ev.get("usage") or usage

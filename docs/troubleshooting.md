@@ -494,6 +494,18 @@ at `maxModelLen` fits in the cache, and a pinned cache size is compared against 
 not against what you intend to send. **Fix:** set `maxModelLen` in the same change to something one
 request's worth of KV fits inside.
 
+## Symptom: a restarted engine crash-loops with "enable_extensible_kv_cache: it sizes the KV cache from measured memory, which kv_cache_memory_bytes overrides"
+
+The config served, then a task replacement or a rollback on the same instance never comes up; its log shows
+`Applying persisted startup plan ... kv_cache_memory_bytes=...` before the error. **Cause:** `container/serve`
+keeps the engine's startup plan (the KV size its first start measured) on the host, so a restart skips the
+memory profiling. Seen with vLLM's Ergo image serving Ergo on eight B200s, where the error came from a config check
+during FlashInfer autotuning; why that path runs for Ergo is not established. The same image serving the shipped
+model on one g7e applied the plan and served, and so did vLLM 0.34.0 with the shipped model and with a hybrid Mamba
+model (NVIDIA-Nemotron-Nano-9B-v2). **Fix:** `extraEnv: {VLLM_ENABLE_STARTUP_PLAN: "0"}`: no plan is saved or
+applied, so a restart profiles memory again. Measured with the Ergo image and the shipped model on one g7e, not with
+Ergo itself: 5.4 against 4.9 minutes from stopping the task to a healthy replacement, one restart each.
+
 ## Symptom: `Insufficient space in /dev/shm`
 
 ```
