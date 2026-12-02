@@ -274,8 +274,9 @@ start (`no kernel image is available for execution on the device`). `Inkling-2-S
 image on eight B200s (an assertion on its quantisation config, with or without `--quantization inkling2`).
 
 Amazon's Ergo is not in a vLLM release yet. It served on one `p6-b200.48xlarge` from vLLM's Ergo image
-(`FROM vllm/vllm-openai:amazon-fmr-ergo` in `container/Dockerfile`, then `scripts/build_image.py` with a tag of its
-own) with vLLM's recipe for eight B300s plus expert parallelism, which the image refuses to start without:
+(`FROM vllm/vllm-openai:amazon-fmr-ergo` in `container/Dockerfile` and a `TAG` of its own in `scripts/build_image.py`;
+the tag moves, the build measured was 7fd7b0f) with vLLM's recipe for eight B300s plus expert parallelism, which the
+image refuses to start without:
 
 ```yaml
 instanceType: p6-b200.48xlarge
@@ -305,24 +306,27 @@ extraEnv:
 ```
 
 Measured with it (vLLM's Ergo image, 1k-token prompts and 190-token answers unless named):
-- **Throughput:** 37.7 requests a second at 256 in flight. Leave `maxNumSeqs` at the stack's 256: the recipe's 64
-  caps it at 22 from 64 in flight on, and the requests above 64 wait (time to first token 8.6 s at 256).
-- **The drafter pays at every load:** without it 0.80x at the same cap, and one request decodes at 99 instead of
-  242 tokens a second (448 on a long answer).
+- **Throughput:** 37.7 requests a second at 256 in flight on unique prompts, 64.8 on cached ones. Leave `maxNumSeqs`
+  at the stack's 256: the recipe's 64 caps unique prompts at 22 from 64 in flight on, and the requests above 64 wait
+  (time to first token 8.6 s at 256).
+- **The drafter pays at every load:** without it 0.83x at the stack's cap and 0.77x at the recipe's (medians over 25
+  rows, none faster), and one request decodes at 99 instead of 242 tokens a second (448 on a long answer).
 - **Time to first token**, streamed, the first token of its reasoning: 46 ms alone, 0.15 s at 64 in flight with
   the recipe's cap; 0.45 s for a 32k prompt, 1.5 s for 100k, and 42 s for one prompt of 1,002,300 tokens sent from
   Europe (its upload included), which still found the fact hidden in it.
-- **KV cache:** 72 GiB per GPU holds 14M tokens at the recipe's cap and 8.3M at 256 (the drafter's own pool grows
-  with the cap; 17M without it): only the 16 global-attention layers keep the whole context. Shared
+- **KV cache:** 72 and 71 GiB per GPU hold 14M tokens at the recipe's cap and 8.3M at 256 with the drafter, 17M
+  without it at either cap: only the 16 global-attention layers keep the whole context. Shared
   prefixes come from the cache (94% of prompt tokens on a shared 1k prefix), and cached 16k and 32k prompts serve
-  as fast as cached 1k ones.
+  within 10% of cached 1k ones.
 - **Answers:** GSM8K 97.3% +- 0.5 on the full test set at its sampling defaults (temperature 1.0, top_p 0.99).
   It always reasons unless asked not to: `"chat_template_kwargs": {"enable_thinking": false}` gave the same short
   answers in 3 to 13 tokens instead of 60 to 180. Tool calls (parallel and chained), strict tool schemas and
   `json_schema` output came back right, and `/v1/responses` works.
-- **Other layouts measured worse:** attention DP2 x TP4 0.86x of this at 512 in flight; the MXFP8 build fits only
-  without the drafter (150 GiB of weights per GPU, 1.7M tokens of KV) and served 0.75x of MXFP4 at the same
-  settings, with the same GSM8K within error.
+- **Other layouts:** attention DP2 x TP4 (64 requests per half) matched it overall, 1.00x over 25 rows (0.59 to
+  1.12x), and 0.86x on 1k unique prompts at 512 in flight. The MXFP8 build failed at start with the drafter (an NCCL
+  error during warm-up, cause not established); without it, at `maxModelLen` 131072 and utilisation 0.97, it held
+  150 GiB of weights and 1.7M tokens of KV per GPU and served 0.77x of MXFP4 without the drafter, with the same GSM8K
+  within error.
 
 Formats, kernels and what each one costs in throughput and in answers are in *Choosing a model to host*,
 *Quantisation is two independent decisions* and the two quality sections of
