@@ -275,8 +275,9 @@ image on eight B200s (an assertion on its quantisation config, with or without `
 
 Amazon's Ergo is not in a vLLM release yet. It served on one `p6-b200.48xlarge` from vLLM's Ergo image
 (`FROM vllm/vllm-openai:amazon-fmr-ergo` in `container/Dockerfile` and a `TAG` of its own in `scripts/build_image.py`;
-the tag moves, the build measured was 7fd7b0f) with vLLM's recipe for eight B300s plus expert parallelism, which the
-image refuses to start without:
+the tag moves, the build measured was 7fd7b0f) with the command vLLM's recipe site gives for eight B300s. Copy the
+whole command, not only a preset's arguments in the recipe file: its strategy adds `--enable-expert-parallel`
+(`enableExpertParallel` below), and the image refuses to start without it:
 
 ```yaml
 instanceType: p6-b200.48xlarge
