@@ -246,8 +246,8 @@ measured default. Sizes are the checkpoint's, GPUs are per engine:
 | `google/gemma-4-26B-A4B-it` | MoE, 3.8B active, hybrid sliding/global attention | 1 | bf16, Red Hat fp8, NVIDIA NVFP4 | `toolCallParser: gemma4` and `reasoningParser: gemma4`, the second even with thinking off (*Tool calling*); with the Red Hat, NVIDIA or Google builds `quantization: ""` (they declare their own method and the load-time flag conflicts: troubleshooting *does not match the quantization*); Apache-2.0, no token needed |
 | `google/gemma-4-31B-it` | dense, hybrid attention | 1 | bf16, Red Hat fp8, Google QAT W4A16, NVIDIA NVFP4 | as above; in bf16 also `maxModelLen: 131072`: its 262k context does not fit next to 62 GB of weights on a 96 GB card (*Will my model fit?*) |
 | `google/gemma-4-12B-it` | dense, encoder-free multimodal | 1 | bf16, Red Hat fp8, Google QAT W4A16 | as above |
-
 | `Qwen/Qwen4-35B-A3B-FP8` (vLLM's Qwen4 image) | MoE, 3B active, linear and sparse attention, image and video in | 1 | publisher fp8 | the config below |
+
 Served on eight H100s or eight B200s with vLLM 0.30.0, or 0.34.0 where the row says so. DeepSeek-V4-Flash
 was also served on 0.32.0; the others were not re-run on later releases. Give all of them `extraEnv: {VLLM_ENGINE_READY_TIMEOUT_S: "1200"}` (troubleshooting, *never
 becomes ready*), and raise `healthCheckGraceMinutes` for a first start longer than 30 minutes (*Health-check
@@ -356,23 +356,27 @@ extraEnv:
 
 Measured with it on that host, against the shipped Qwen3-30B-A3B on the same host (1k-token prompts, 190-token answers):
 - **Speed:** ahead on unique prompts at low load (1.12 to 1.24x at 8 in flight), behind at 64 (0.86 to 0.93x), and at
-  the median, 1.08x; one request decodes at 216 tokens a second against 166.
-- **Many requests at once:** at most 79 ran at a time with its cache full, so above that requests wait: time to first token
-  4.5 s at 128 in flight and 12.4 s at 256, against Qwen3's 0.41 and 0.46 s. Why each request takes that much cache is not
+  the median, 1.07x; one request decodes at 216 tokens a second against 166.
+- **Many requests at once:** at most 79 ran at a time with its cache full, so above that requests wait: median time to
+  first token 4.5 s at 128 in flight and 12.4 s at 256, against Qwen3's 0.41 and 0.46 s. Why each request takes that much cache is not
   established.
-- **Shared prefixes:** its cache keeps 2,176-token blocks (`Setting attention block size to 2176 tokens` in the log), so a
-  shared prefix shorter than that is never reused: cached 1k and 4k prompts served 0.70x of Qwen3's (median). A 4k shared
-  prefix fills one block and served 1.8x its unique rate at 64 in flight.
-- **Long prompts:** time to first token 0.90 s at 32k and 2.8 s at 100k, against 1.6 and 11.9 s (30 of its 40 layers are
-  linear attention). The cache holds 4.2M tokens, so the full 1,048,576 context fits; one prompt of 1,009,144 tokens still
+- **Shared prefixes:** its cache keeps 2,176-token blocks (`Setting attention block size to 2176 tokens` in the log), and
+  a 1k shared prefix got no cache hits at all. Cached 1k and 4k prompts served 0.70x of Qwen3's at the median (0.48 to
+  1.02x, about half at 64 in flight). A 4k shared prefix fills one block and served 1.8x its unique rate at 64 in flight.
+- **Long prompts:** median time to first token 0.90 s at 32k and 2.8 s at 100k, against 1.6 and 11.9 s, likely because 30
+  of its 40 layers are linear attention. The cache holds 4.2M tokens, so the full 1,048,576 context fits; one prompt of 1,009,144 tokens still
   found the fact hidden in it.
 - **Answers:** GSM8K 97.1% +- 0.5 on the full test set at its thinking defaults, 96.5% with thinking off, against Qwen3's
-  96.2%. The chart test image, strict tool schemas, parallel and chained tool calls and `json_schema` output came back right.
-- **Thinking:** `reasoning_effort` `xhigh`, `high` (the default) and `low` change how long it reasons; `none` turns it off.
-  `off` works only inside `chat_template_kwargs` (as `"enable_thinking": false` does); as a request field it is a 400.
-- **The settings above, measured:** nvfp4 KV holds 1.7x the tokens of fp8 and served 1.10x faster with the same GSM8K; the
-  MTP drafter 1.17x, 216 against 157 tokens a second for one request. Reading the n-gram table from disk instead
-  (`'{"disk_offload": true}'`) frees 19 GiB for 69% more cache at 0.89x the speed; `--language-model-only` frees about 1 GiB.
+  96.2%: level within error. The chart test image, strict tool schemas, parallel and chained tool calls and `json_schema` output came back right.
+- **Thinking:** `reasoning_effort: low` reasons less (195 and 212 tokens against 457 and 316 at `high` on one equation, two
+  runs); `xhigh` and `high` were not distinguishable on three prompts. `reasoning_effort: none` turns thinking off, and so
+  do `chat_template_kwargs` with `reasoning_effort: off` or `enable_thinking: false`; `reasoning_effort: off` as a request
+  field is a 400.
+- **nvfp4 KV:** 1.7x the tokens of fp8 KV and 1.10x its speed, with the same GSM8K.
+- **The MTP drafter:** 1.17x, and 216 against 157 tokens a second for one request.
+- **The n-gram table read from disk** (`'{"disk_offload": true}'`): 19 GiB freed on the GPU for 69% more cache, at
+  0.89x the speed.
+- **`--language-model-only`:** frees about 1 GiB.
 
 Formats, kernels and what each one costs in throughput and in answers are in *Choosing a model to host*,
 *Quantisation is two independent decisions* and the two quality sections of
