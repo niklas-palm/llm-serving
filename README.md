@@ -247,6 +247,7 @@ measured default. Sizes are the checkpoint's, GPUs are per engine:
 | `google/gemma-4-31B-it` | dense, hybrid attention | 1 | bf16, Red Hat fp8, Google QAT W4A16, NVIDIA NVFP4 | as above; in bf16 also `maxModelLen: 131072`: its 262k context does not fit next to 62 GB of weights on a 96 GB card (*Will my model fit?*) |
 | `google/gemma-4-12B-it` | dense, encoder-free multimodal | 1 | bf16, Red Hat fp8, Google QAT W4A16 | as above |
 
+| `Qwen/Qwen4-35B-A3B-FP8` (vLLM's Qwen4 image) | MoE, 3B active, linear and sparse attention, image and video in | 1 | publisher fp8 | the config below |
 Served on eight H100s or eight B200s with vLLM 0.30.0, or 0.34.0 where the row says so. DeepSeek-V4-Flash
 was also served on 0.32.0; the others were not re-run on later releases. Give all of them `extraEnv: {VLLM_ENGINE_READY_TIMEOUT_S: "1200"}` (troubleshooting, *never
 becomes ready*), and raise `healthCheckGraceMinutes` for a first start longer than 30 minutes (*Health-check
@@ -328,6 +329,50 @@ Measured with it (vLLM's Ergo image, 1k-token prompts and 190-token answers unle
   error during warm-up, cause not established); without it, at `maxModelLen` 131072 and utilisation 0.97, it held
   150 GiB of weights and 1.7M tokens of KV per GPU and served 0.77x of MXFP4 without the drafter, with the same GSM8K
   within error.
+
+Qwen4-35B-A3B is not in a vLLM release yet either. Its FP8 build served on one `g7e.2xlarge` from vLLM's Qwen4 image
+(`FROM vllm/vllm-openai:qwen4` and a `TAG` of its own; the build measured was f247de7) with the command vLLM's recipe site
+gives for an RTX Pro 6000, plus one change. The recipe keeps the model's 20 GB n-gram table in host RAM, which the
+container's 38 GiB on this instance (0.60 of 64 GiB) cannot hold: the engine was killed for memory twice. Keeping the table
+on the GPU fits (`--engram-config`):
+
+```yaml
+instanceType: g7e.2xlarge
+modelId: Qwen/Qwen4-35B-A3B-FP8
+estimatedParamsBillions: 60   # 39.7 GB of weights and the 20.5 GB n-gram table, both on the GPU
+toolCallParser: qwen4
+reasoningParser: qwen4
+tuning:
+  kvCacheDtype: auto          # the nvfp4 below replaces it
+extraArgs: >-
+  --trust-remote-code --max-model-len auto --disable-flashinfer-autotune
+  --kv-cache-dtype nvfp4 --attention-config.indexer_kv_dtype fp8
+  --speculative-config '{"method": "mtp", "num_speculative_tokens": 3, "index_share_for_mtp_iteration": true}'
+  --engram-config '{"cpu_offload": false}'
+extraEnv:
+  VLLM_USE_RUST_FRONTEND: "1"
+  VLLM_ENGINE_READY_TIMEOUT_S: "1800"
+```
+
+Measured with it on that host, against the shipped Qwen3-30B-A3B on the same host (1k-token prompts, 190-token answers):
+- **Speed:** ahead on unique prompts at low load (1.12 to 1.24x at 8 in flight), behind at 64 (0.86 to 0.93x), and at
+  the median, 1.08x; one request decodes at 216 tokens a second against 166.
+- **Many requests at once:** at most 79 ran at a time with its cache full, so above that requests wait: time to first token
+  4.5 s at 128 in flight and 12.4 s at 256, against Qwen3's 0.41 and 0.46 s. Why each request takes that much cache is not
+  established.
+- **Shared prefixes:** its cache keeps 2,176-token blocks (`Setting attention block size to 2176 tokens` in the log), so a
+  shared prefix shorter than that is never reused: cached 1k and 4k prompts served 0.70x of Qwen3's (median). A 4k shared
+  prefix fills one block and served 1.8x its unique rate at 64 in flight.
+- **Long prompts:** time to first token 0.90 s at 32k and 2.8 s at 100k, against 1.6 and 11.9 s (30 of its 40 layers are
+  linear attention). The cache holds 4.2M tokens, so the full 1,048,576 context fits; one prompt of 1,009,144 tokens still
+  found the fact hidden in it.
+- **Answers:** GSM8K 97.1% +- 0.5 on the full test set at its thinking defaults, 96.5% with thinking off, against Qwen3's
+  96.2%. The chart test image, strict tool schemas, parallel and chained tool calls and `json_schema` output came back right.
+- **Thinking:** `reasoning_effort` `xhigh`, `high` (the default) and `low` change how long it reasons; `none` turns it off.
+  `off` works only inside `chat_template_kwargs` (as `"enable_thinking": false` does); as a request field it is a 400.
+- **The settings above, measured:** nvfp4 KV holds 1.7x the tokens of fp8 and served 1.10x faster with the same GSM8K; the
+  MTP drafter 1.17x, 216 against 157 tokens a second for one request. Reading the n-gram table from disk instead
+  (`'{"disk_offload": true}'`) frees 19 GiB for 69% more cache at 0.89x the speed; `--language-model-only` frees about 1 GiB.
 
 Formats, kernels and what each one costs in throughput and in answers are in *Choosing a model to host*,
 *Quantisation is two independent decisions* and the two quality sections of
